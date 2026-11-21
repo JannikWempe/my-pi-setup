@@ -1,6 +1,10 @@
 # Dependencies
 node_modules/
 
+# pi-managed package installs (npm: and git: packages)
+/npm/
+/git/
+
 # Downloaded/generated executables
 bin/
 fff/
