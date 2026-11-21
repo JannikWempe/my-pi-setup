@@ -3,6 +3,7 @@ import test from "node:test";
 import { homedir } from "node:os";
 import {
   formatDirectory,
+  formatSessionName,
   categorizeSkillsSection,
   extractModelInvocableSkillNames,
 } from "./index.ts";
@@ -102,4 +103,14 @@ test("splits the startup skill list and keeps expanded path details", () => {
   assert.match(skills.text, /<label>user-only<\/label>/);
   assert.match(skills.text, /<value>handoff<\/value>/);
   assert.match(skills.text, /~\/\.pi\/agent\/skills\/handoff\/SKILL\.md/);
+});
+
+test("session names are sanitized and blank names are dropped", () => {
+  assert.equal(formatSessionName(undefined), undefined);
+  assert.equal(formatSessionName("  "), undefined);
+  assert.equal(formatSessionName("\x1b[31m\x1b[0m"), undefined);
+  assert.equal(
+    formatSessionName(" Refactor\x1b]0;evil\x07 auth "),
+    "Refactor auth",
+  );
 });

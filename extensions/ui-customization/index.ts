@@ -25,7 +25,7 @@ type Rgb = [number, number, number];
 interface RenderableNode {
   children?: RenderableNode[];
   invalidate(): void;
-  render(width: number): string[];
+  render(width: number): readonly string[];
 }
 
 interface ExpandableTextNode extends RenderableNode {
@@ -275,6 +275,12 @@ export function formatDirectory(cwd: string) {
   return sanitizeTerminalLabel(display);
 }
 
+/** Sanitized `/name` label, or undefined when unset or blank after sanitizing. */
+export function formatSessionName(name: string | undefined) {
+  const label = name ? sanitizeTerminalLabel(name).trim() : "";
+  return label || undefined;
+}
+
 function center(text: string, width: number) {
   const padding = Math.max(0, Math.floor((width - visibleWidth(text)) / 2));
   return truncateToWidth(`${" ".repeat(padding)}${text}`, width);
@@ -302,6 +308,7 @@ function columns(left: string, right: string, width: number) {
 
 export default function uiCustomization(pi: ExtensionAPI) {
   let title = "pi";
+  let sessionName: string | undefined;
   let modelInfo = emptyModelInfoState();
   let gitInfo = emptyGitInfoState();
   let requestRender: (() => void) | undefined;
@@ -376,7 +383,9 @@ export default function uiCustomization(pi: ExtensionAPI) {
       return {
         invalidate() {},
         render(width: number) {
-          const directory = theme.fg("text", formatDirectory(ctx.cwd));
+          const directory = sessionName
+            ? `${theme.fg("accent", sessionName)}${theme.fg("muted", " · ")}${theme.fg("text", formatDirectory(ctx.cwd))}`
+            : theme.fg("text", formatDirectory(ctx.cwd));
           const fileLabel = gitInfo.changedFiles === 1 ? "file" : "files";
           let git = gitInfo.branch
             ? `${gitInfo.branch} · ${gitInfo.changedFiles} ${fileLabel} changed`
@@ -440,12 +449,25 @@ export default function uiCustomization(pi: ExtensionAPI) {
       };
     });
 
-    ctx.ui.setTitle(`pi · ${title}`);
+    updateTitle(ctx);
     pi.events.emit(REFRESH_CHANNEL, undefined);
   }
 
+  function updateTitle(ctx: ExtensionContext) {
+    ctx.ui.setTitle(
+      sessionName ? `pi · ${sessionName} · ${title}` : `pi · ${title}`,
+    );
+  }
+
+  pi.on("session_info_changed", (event, ctx) => {
+    sessionName = formatSessionName(event.name);
+    if (ctx.mode === "tui") updateTitle(ctx);
+    requestRender?.();
+  });
+
   pi.on("session_start", (_event, ctx) => {
     title = formatDirectory(ctx.cwd);
+    sessionName = formatSessionName(ctx.sessionManager.getSessionName());
     modelInfo = emptyModelInfoState();
     gitInfo = emptyGitInfoState();
     install(ctx);
