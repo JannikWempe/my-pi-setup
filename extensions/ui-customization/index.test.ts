@@ -6,6 +6,8 @@ import {
   formatSessionName,
   categorizeSkillsSection,
   extractModelInvocableSkillNames,
+  findLastMessageTime,
+  formatMessageTime,
 } from "./index.ts";
 
 test("directory labels strip terminal controls while preserving home abbreviation", () => {
@@ -103,6 +105,22 @@ test("splits the startup skill list and keeps expanded path details", () => {
   assert.match(skills.text, /<label>user-only<\/label>/);
   assert.match(skills.text, /<value>handoff<\/value>/);
   assert.match(skills.text, /~\/\.pi\/agent\/skills\/handoff\/SKILL\.md/);
+});
+
+test("last message time uses the newest user or assistant message", () => {
+  const at = new Date(2026, 10, 7, 9, 5).getTime();
+  assert.equal(formatMessageTime(at), "2026-11-07 09:05");
+  assert.equal(formatMessageTime(null), "—");
+  assert.equal(
+    findLastMessageTime([
+      { type: "message", message: { role: "user", timestamp: 1 } },
+      { type: "message", message: { role: "assistant", timestamp: at } },
+      { type: "message", message: { role: "toolResult", timestamp: 3 } },
+      { type: "model_change" },
+    ]),
+    at,
+  );
+  assert.equal(findLastMessageTime([{ type: "model_change" }]), null);
 });
 
 test("session names are sanitized and blank names are dropped", () => {

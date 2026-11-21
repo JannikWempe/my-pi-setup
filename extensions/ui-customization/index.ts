@@ -306,9 +306,41 @@ function columns(left: string, right: string, width: number) {
   );
 }
 
+const pad2 = (value: number) => String(value).padStart(2, "0");
+
+/** Local "YYYY-MM-DD HH:mm" for the footer's last-message stamp. */
+export function formatMessageTime(timestamp: number | null) {
+  if (timestamp === null || !Number.isFinite(timestamp)) return "—";
+  const date = new Date(timestamp);
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+}
+
+type ChatMessage = { role: string; timestamp?: number };
+
+const isChatMessage = (message: ChatMessage) =>
+  message.role === "user" || message.role === "assistant";
+
+/** Timestamp of the newest user or assistant message on the current branch. */
+export function findLastMessageTime(
+  entries: ReadonlyArray<{ type: string; message?: ChatMessage }>,
+) {
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const message = entries[index].message;
+    if (
+      entries[index].type === "message" &&
+      message &&
+      isChatMessage(message)
+    ) {
+      return typeof message.timestamp === "number" ? message.timestamp : null;
+    }
+  }
+  return null;
+}
+
 export default function uiCustomization(pi: ExtensionAPI) {
   let title = "pi";
   let sessionName: string | undefined;
+  let lastMessageAt: number | null = null;
   let modelInfo = emptyModelInfoState();
   let gitInfo = emptyGitInfoState();
   let requestRender: (() => void) | undefined;
@@ -407,10 +439,6 @@ export default function uiCustomization(pi: ExtensionAPI) {
             modelInfo.contextWindow > 0
               ? formatTokens(modelInfo.contextWindow)
               : "?";
-          const tps =
-            modelInfo.tokensPerSecond === null
-              ? "— tok/s"
-              : `${Math.round(modelInfo.tokensPerSecond)} tok/s`;
           const contextUsage = `${contextPercent}%/${contextWindow}`;
           const styledContextUsage =
             modelInfo.contextTokens !== null &&
@@ -422,7 +450,7 @@ export default function uiCustomization(pi: ExtensionAPI) {
                 : theme.fg("muted", contextUsage);
           const usage = `${styledContextUsage}${theme.fg(
             "muted",
-            ` · $${modelInfo.cost.toFixed(2)} · ${tps}`,
+            ` · ${formatMessageTime(lastMessageAt)}`,
           )}`;
           const model = modelInfo.provider
             ? `${modelInfo.provider}/${modelInfo.modelId} · ${modelInfo.thinking}`
@@ -470,7 +498,19 @@ export default function uiCustomization(pi: ExtensionAPI) {
     sessionName = formatSessionName(ctx.sessionManager.getSessionName());
     modelInfo = emptyModelInfoState();
     gitInfo = emptyGitInfoState();
+    lastMessageAt = findLastMessageTime(ctx.sessionManager.getBranch());
     install(ctx);
+  });
+
+  pi.on("message_end", (event) => {
+    if (!isChatMessage(event.message)) return;
+    lastMessageAt = event.message.timestamp ?? Date.now();
+    requestRender?.();
+  });
+
+  pi.on("session_tree", (_event, ctx) => {
+    lastMessageAt = findLastMessageTime(ctx.sessionManager.getBranch());
+    requestRender?.();
   });
 
   pi.on("resources_discover", (_event, ctx) => {
