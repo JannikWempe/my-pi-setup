@@ -45,3 +45,6 @@ skills/*
 .idea/
 /skills/code-review
 /mcp.json
+
+# pi-web-access state
+/pi-web-access/last-seen-version.json
