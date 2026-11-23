@@ -46,6 +46,7 @@ import {
   buildTerminalResultMessage,
   describeTerminal,
 } from "./src/prompt.ts";
+import { publishLiveSource } from "../shared/live-registry.ts";
 import { createDeferredResultDelivery } from "./src/result-delivery.ts";
 import {
   createTerminalRuntime,
@@ -63,6 +64,8 @@ export default function (pi: ExtensionAPI) {
   let sessionContext: ExtensionContext | undefined;
   let ui: ExtensionUIContext | undefined;
   let unsubStatus: (() => void) | undefined;
+  let resolvedManager: TerminalManagerShape | undefined;
+  let unpublishView: (() => void) | undefined;
   const resultDelivery = createDeferredResultDelivery<TerminalSnapshot>();
 
   const getRuntime = () => (runtime ??= createTerminalRuntime());
@@ -76,6 +79,8 @@ export default function (pi: ExtensionAPI) {
         unsubStatus?.();
         unsubStatus = manager.view.subscribe(() => updateWidget(manager));
         updateWidget(manager);
+        resolvedManager = manager;
+        publishView();
         return manager;
       });
     return managerPromise;
@@ -168,9 +173,24 @@ export default function (pi: ExtensionAPI) {
     if (sessionContext?.isIdle()) flushResults();
   };
 
+  /** Expose the read model to in-process observers (e.g. the optional Paseo
+   * bridge). Needs both the session and the lazily created manager. */
+  const publishView = () => {
+    if (unpublishView || !sessionContext || !resolvedManager) return;
+    unpublishView = publishLiveSource({
+      kind: "background-terminals",
+      sessionId: sessionContext.sessionManager.getSessionId(),
+      sessionFile: sessionContext.sessionManager.getSessionFile(),
+      mode: sessionContext.mode,
+      cwd: sessionContext.cwd,
+      value: resolvedManager.view,
+    });
+  };
+
   pi.on("session_start", (_event, ctx) => {
     sessionContext = ctx;
     if (ctx.hasUI) ui = ctx.ui;
+    publishView();
   });
 
   // Drain deferred results when the agent settles: together with the
@@ -184,6 +204,9 @@ export default function (pi: ExtensionAPI) {
   // disposeAll → every entry scope → SIGTERM→SIGKILL tree kill, each close
   // bounded so a wedged process cannot hang shutdown.
   pi.on("session_shutdown", async () => {
+    unpublishView?.();
+    unpublishView = undefined;
+    resolvedManager = undefined;
     sessionContext = undefined;
     resultDelivery.clear();
     unsubStatus?.();

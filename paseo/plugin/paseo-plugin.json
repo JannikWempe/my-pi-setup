@@ -1,0 +1,9 @@
+{
+  "id": "pi-bridge",
+  "name": "pi bridge",
+  "description": "Inspect and manage a pi agent's background terminals from Paseo.",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.17.0"
+  }
+}

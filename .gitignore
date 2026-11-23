@@ -52,3 +52,6 @@ skills/*
 
 # pi-web-access state
 /pi-web-access/last-seen-version.json
+
+# pi ↔ Paseo bridge sockets
+/run/
