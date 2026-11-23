@@ -24,8 +24,5 @@
     "format:check": "prettier --check \"extensions/**/*.{ts,cjs}\" \"*.json\"",
     "test": "node --test --experimental-strip-types extensions/*/*.test.ts",
     "check:all": "npm run check && npm run check --workspaces --if-present"
-  },
-  "overrides": {
-    "@effect/platform-node-shared": "4.0.3"
   }
 }
