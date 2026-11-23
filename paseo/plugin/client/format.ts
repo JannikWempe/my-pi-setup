@@ -105,5 +105,29 @@ export function useConfirm() {
   };
 }
 
-/** Panel selection requested from outside the panel (pill popover → panel). */
-export const pendingSelection = new Map<string, string>();
+export const TERMINALS_PANEL = "terminals";
+export const SUBAGENTS_PANEL = "subagents";
+
+/** Panel selection requested from outside the panel (pill, slash command, other panel). */
+const pendingSelection = new Map<string, string>();
+
+export function requestSelection(panel: string, agentId: string, key: string) {
+  pendingSelection.set(`${panel}:${agentId}`, key);
+}
+
+export function takeSelection(panel: string, agentId: string) {
+  const id = `${panel}:${agentId}`;
+  const key = pendingSelection.get(id);
+  pendingSelection.delete(id);
+  return key;
+}
+
+export function percent(part?: number, whole?: number) {
+  if (!part || !whole) return undefined;
+  return `${Math.round((part / whole) * 100)}%`;
+}
+
+export function formatTokens(n?: number) {
+  if (n === undefined) return undefined;
+  return n >= 1000 ? `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1)}k` : String(n);
+}

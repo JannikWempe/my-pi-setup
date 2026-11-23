@@ -15,11 +15,19 @@ import {
   type LiveSource,
 } from "../../../extensions/shared/live-registry.ts";
 import {
+  resolveSubagent,
+  subagentSources,
+  subagentsBySessionFile,
+  subagentToWire,
+  TranscriptCursor,
+} from "./subagents.ts";
+import {
   PROTOCOL,
   type Chunk,
   type SessionWire,
   type State,
   type Stream,
+  type SubagentWire,
   type TerminalWire,
 } from "./protocol.ts";
 
@@ -163,10 +171,6 @@ function toWire(sessionId: string, snap: SnapshotLike): TerminalWire {
   };
 }
 
-function sessionLabel(source: LiveSource) {
-  if (source.mode !== "print") return "Main session";
-  return `Subagent ${source.sessionId.slice(0, 8)}`;
-}
 
 type Source = LiveSource<TerminalViewLike>;
 
@@ -177,21 +181,35 @@ function sources(): Source[] {
 export function buildState(): State {
   const sessions: SessionWire[] = [];
   const terminals: TerminalWire[] = [];
+  const subagents: SubagentWire[] = [];
+  const owners = subagentsBySessionFile();
   const ordered = sources().sort(
     (a, b) => Number(a.mode === "print") - Number(b.mode === "print"),
   );
   for (const source of ordered) {
     const list = source.value.list();
     if (list.length === 0) continue;
+    const isChild = source.mode === "print";
+    const owner = source.sessionFile ? owners.get(source.sessionFile) : undefined;
     sessions.push({
       sessionId: source.sessionId,
-      kind: source.mode === "print" ? "subagent" : "main",
-      label: sessionLabel(source),
+      kind: isChild ? "subagent" : "main",
+      label: !isChild
+        ? "Main session"
+        : owner
+          ? owner.title
+          : `Subagent ${source.sessionId.slice(0, 8)}`,
+      ...(owner ? { subagentKey: owner.key } : {}),
       cwd: source.cwd,
     });
     for (const snap of list) terminals.push(toWire(source.sessionId, snap));
   }
-  return { sessions, terminals };
+  for (const source of subagentSources()) {
+    for (const snap of source.value.list())
+      subagents.push(subagentToWire(source.sessionId, snap));
+  }
+  subagents.sort((a, b) => b.createdAt - a.createdAt);
+  return { sessions, terminals, subagents };
 }
 
 function resolve(key: string) {
@@ -206,11 +224,9 @@ function resolve(key: string) {
 
 // --- Hub -----------------------------------------------------------------------
 
-interface Follow {
-  key: string;
-  stream: Stream;
-  offset: number;
-}
+type Follow =
+  | { type: "output"; key: string; stream: Stream; offset: number }
+  | { type: "transcript"; key: string; cursor: TranscriptCursor };
 
 interface Conn {
   socket: net.Socket;
@@ -265,7 +281,8 @@ export async function startHub(options: HubOptions): Promise<Hub | undefined> {
   fs.rmSync(socketPath, { force: true });
 
   const conns = new Set<Conn>();
-  const viewSubs = new Map<Source, () => void>();
+  type Subscribable = { value: { subscribe(l: () => void): () => void } };
+  const viewSubs = new Map<Subscribable, () => void>();
   let timer: NodeJS.Timeout | undefined;
   let closed = false;
 
@@ -288,6 +305,14 @@ export async function startHub(options: HubOptions): Promise<Hub | undefined> {
         }
       }
       for (const [followId, follow] of conn.follows) {
+        if (follow.type === "transcript") {
+          const found = resolveSubagent(follow.key);
+          if (!found) continue;
+          const event = follow.cursor.next(found.snap);
+          if (event)
+            send(conn, { type: "event", event: "transcript", followId, transcript: event });
+          continue;
+        }
         const found = resolve(follow.key);
         if (!found) continue;
         const out = found.snap[follow.stream];
@@ -310,7 +335,10 @@ export async function startHub(options: HubOptions): Promise<Hub | undefined> {
   };
 
   const resync = () => {
-    const current = new Set(sources());
+    const current = new Set<Subscribable>([
+      ...sources(),
+      ...subagentSources(),
+    ]);
     for (const [source, unsub] of viewSubs) {
       if (current.has(source)) continue;
       unsub();
@@ -358,6 +386,7 @@ export async function startHub(options: HubOptions): Promise<Hub | undefined> {
         const fromByte =
           typeof params.fromByte === "number" ? params.fromByte : 0;
         conn.follows.set(followId, {
+          type: "output",
           key,
           stream: params.stream,
           offset: fromByte,
@@ -375,6 +404,39 @@ export async function startHub(options: HubOptions): Promise<Hub | undefined> {
         // Same path as `x` in /ps: the settle still reaches the model.
         found.source.value.requestKill(found.id);
         return { ok: true };
+      }
+      case "subagents.follow": {
+        const followId = String(params.followId ?? "");
+        const key = String(params.key ?? "");
+        if (!followId) throw new Error("followId required");
+        if (!resolveSubagent(key)) throw new Error(`unknown subagent: ${key}`);
+        conn.follows.set(followId, { type: "transcript", key, cursor: new TranscriptCursor() });
+        schedule();
+        return { ok: true };
+      }
+      case "subagents.send": {
+        const found = resolveSubagent(String(params.key ?? ""));
+        const text = typeof params.text === "string" ? params.text.trim() : "";
+        if (!found) throw new Error("unknown subagent");
+        if (!text) throw new Error("text required");
+        found.source.value.requestSend(found.id, text);
+        return { ok: true };
+      }
+      case "subagents.abort": {
+        const found = resolveSubagent(String(params.key ?? ""));
+        if (!found) throw new Error("unknown subagent");
+        // Same path as the TUI dashboard: the result still reaches the model.
+        found.source.value.requestAbort(found.id);
+        return { ok: true };
+      }
+      case "subagents.btw": {
+        const prompt = typeof params.prompt === "string" ? params.prompt.trim() : "";
+        if (!prompt) throw new Error("prompt required");
+        const main = subagentSources().find((s) => s.mode !== "print");
+        if (!main) throw new Error("no main pi session");
+        return main.value
+          .startByTheWay(prompt)
+          .then((id) => ({ key: `${main.sessionId}/${id}` }));
       }
       default:
         throw new Error(`unknown method: ${method}`);
@@ -401,19 +463,18 @@ export async function startHub(options: HubOptions): Promise<Hub | undefined> {
         }
         if (message.type !== "request") continue;
         const id = message.id;
-        try {
-          const result = handle(
-            conn,
-            String(message.method ?? ""),
-            asRecord(message.params),
-          );
-          send(conn, { type: "response", id, result });
-        } catch (error) {
+        const fail = (error: unknown) =>
           send(conn, {
             type: "response",
             id,
             error: error instanceof Error ? error.message : String(error),
           });
+        try {
+          void Promise.resolve(
+            handle(conn, String(message.method ?? ""), asRecord(message.params)),
+          ).then((result) => send(conn, { type: "response", id, result }), fail);
+        } catch (error) {
+          fail(error);
         }
       }
       if (buffered.length > 1024 * 1024) socket.destroy();

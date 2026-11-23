@@ -46,6 +46,7 @@ import { Markdown, Text } from "@earendil-works/pi-tui";
 import { Effect, Option } from "effect";
 import { Type } from "typebox";
 import { resolvePiModel } from "./src/backends/pi.ts";
+import { publishLiveSource } from "../shared/live-registry.ts";
 import { deriveBtwTitle, isModelVisible } from "./src/by-the-way.ts";
 import { loadSubagentDefaults } from "./src/defaults.ts";
 import {
@@ -184,6 +185,19 @@ export default function (pi: ExtensionAPI) {
   let sessionContext: ExtensionContext | undefined;
   let ui: ExtensionUIContext | undefined;
   let unsubStatus: (() => void) | undefined;
+  let unpublishLive: (() => void) | undefined;
+  let resolvedManager: SubagentManagerShape | undefined;
+  /** Listeners of the published live view; survive the lazy manager creation. */
+  const liveListeners = new Set<() => void>();
+  const notifyLive = () => {
+    for (const listener of [...liveListeners]) {
+      try {
+        listener();
+      } catch {
+        // Observers must not break the extension.
+      }
+    }
+  };
   const resultDelivery = createDeferredResultDelivery<SubagentSnapshot>();
   const settingsPath = path.join(getAgentDir(), "settings.json");
   const defaultsConfig = loadSubagentDefaults(settingsPath);
@@ -198,8 +212,13 @@ export default function (pi: ExtensionAPI) {
         manager.view.setOnSettled(onSettled);
         manager.view.setOnPersist(onPersist);
         unsubStatus?.();
-        unsubStatus = manager.view.subscribe(() => updateStatus(manager));
+        unsubStatus = manager.view.subscribe(() => {
+          updateStatus(manager);
+          notifyLive();
+        });
         updateStatus(manager);
+        resolvedManager = manager;
+        notifyLive();
         return manager;
       });
     return managerPromise;
@@ -320,9 +339,53 @@ export default function (pi: ExtensionAPI) {
     pi.appendEntry<SubagentRecord>(SUBAGENT_RECORD_ENTRY, record);
   };
 
+  /** Spawn a "by the way" aside; shared by /btw and live-registry observers. */
+  const spawnByTheWay = async (prompt: string, ctx: ExtensionContext) => {
+    const manager = await getManager();
+    return runTool(
+      getRuntime(),
+      manager.spawn("pi", {
+        origin: "btw",
+        prompt,
+        title: deriveBtwTitle(prompt),
+        cwd: ctx.cwd,
+        parent: parentContextFor(ctx, ctx.cwd),
+      }),
+    );
+  };
+
+  /** Expose subagents to in-process observers (e.g. the optional Paseo
+   * bridge). The manager is created lazily, so the view forwards to it. */
+  const publishLive = (ctx: ExtensionContext) => {
+    unpublishLive?.();
+    unpublishLive = publishLiveSource({
+      kind: "subagents",
+      sessionId: ctx.sessionManager.getSessionId(),
+      sessionFile: ctx.sessionManager.getSessionFile(),
+      mode: ctx.mode,
+      cwd: ctx.cwd,
+      value: {
+        list: () => resolvedManager?.view.list() ?? [],
+        get: (id: string) => resolvedManager?.view.get(id),
+        subscribe: (listener: () => void) => {
+          liveListeners.add(listener);
+          return () => liveListeners.delete(listener);
+        },
+        requestSend: (id: string, text: string) =>
+          resolvedManager?.view.requestSend(id, text),
+        requestAbort: (id: string) => resolvedManager?.view.requestAbort(id),
+        startByTheWay: async (prompt: string) => {
+          if (!sessionContext) throw new Error("Session is not active.");
+          return (await spawnByTheWay(prompt, sessionContext)).id;
+        },
+      },
+    });
+  };
+
   pi.on("session_start", async (_event, ctx) => {
     sessionContext = ctx;
     if (ctx.hasUI) ui = ctx.ui;
+    publishLive(ctx);
     const defaultsError = checkDefaults(ctx);
     if (defaultsError && ctx.hasUI) ctx.ui.notify(defaultsError, "error");
     const records = readSubagentRecords(ctx);
@@ -338,6 +401,9 @@ export default function (pi: ExtensionAPI) {
   pi.on("agent_settled", flushResults);
 
   pi.on("session_shutdown", async () => {
+    unpublishLive?.();
+    unpublishLive = undefined;
+    resolvedManager = undefined;
     sessionContext = undefined;
     resultDelivery.clear();
     unsubStatus?.();
@@ -852,16 +918,7 @@ export default function (pi: ExtensionAPI) {
     const manager = await getManager();
     let snap: SubagentSnapshot;
     try {
-      snap = await runTool(
-        getRuntime(),
-        manager.spawn("pi", {
-          origin: "btw",
-          prompt,
-          title: deriveBtwTitle(prompt),
-          cwd: ctx.cwd,
-          parent: parentContextFor(ctx, ctx.cwd),
-        }),
-      );
+      snap = await spawnByTheWay(prompt, ctx);
     } catch (error) {
       ctx.ui.notify(
         error instanceof Error ? error.message : String(error),

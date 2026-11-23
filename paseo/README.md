@@ -1,13 +1,20 @@
 # Paseo integration (pi bridge)
 
-When Paseo runs pi, it starts it in RPC mode, where pi's TUI overlays (`/ps`, `/subagents`)
-don't work. This folder brings background terminals into Paseo's UI: a terminals panel, a
-composer pill, `/ps`, and a Command Center entry. It shows live, ANSI-colored output and has
-a kill button, with the same behavior as `x` in the TUI `/ps`.
+When Paseo runs pi, it starts it in RPC mode, where pi's TUI overlays (`/ps`, `/subagents`,
+`/btw`) don't work. This folder brings them into Paseo's UI:
+
+- **Terminals:** a panel, a composer pill, `/ps`, and a Command Center entry. Output is live
+  and ANSI-colored, and kill behaves like `x` in the TUI `/ps`. Terminals of pi subagents
+  are grouped under the subagent's title.
+- **Subagents:** a panel, a composer pill, `/subagents`, `/btw <question>`, and a Command
+  Center entry. The panel shows a live transcript (markdown, thinking, tool calls), lets you
+  steer a running subagent or send a follow-up, cancel it, and ask "by the way" side
+  questions. Cancel behaves like the TUI, so the result still reaches the model.
 
 ```
 pi process (PASEO_AGENT_ID set by Paseo)
-  background-terminals ──publish──▶ extensions/shared/live-registry.ts (in-process, generic)
+  background-terminals ─┐
+  subagents ────────────┴─publish──▶ extensions/shared/live-registry.ts (in-process, generic)
                                           │ read
   paseo/pi-extension (hub) ◀──────────────┘
       unix socket ~/.pi/agent/run/paseo/<agentId>.sock (JSONL, protocol in src/protocol.ts)
@@ -61,13 +68,11 @@ The wire types live twice: in `pi-extension/src/protocol.ts` and as zod schemas 
 2. Remove `./paseo/pi-extension` from `settings.json` `extensions`.
 3. Delete `paseo/`.
 
-`extensions/shared/live-registry.ts` and the `publishView` hook in
-`extensions/background-terminals/index.ts` are generic and contain nothing specific to
-Paseo, so they can stay.
+`extensions/shared/live-registry.ts` and the small publish hooks in
+`extensions/background-terminals/index.ts` and `extensions/subagents/index.ts` are generic
+and contain nothing specific to Paseo, so they can stay.
 
 ## Next
 
-- Subagents: publish the subagents read model to the live registry. Add list, transcript
-  tail, cancel, and send in the plugin, and use subagent titles as session labels.
 - Possibly "follow in a Paseo terminal" (`tail -f` of the log file), if the SDK can open
   terminals.

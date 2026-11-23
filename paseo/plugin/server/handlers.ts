@@ -2,12 +2,14 @@ import type { PluginSubscriptionContext } from "@getpaseo/plugin/server";
 import type { z } from "zod";
 import type {
   agentsWatch,
+  agentWatch,
   Chunk,
   Session,
   Stream,
+  Subagent,
+  subagentTranscript,
   Terminal,
   terminalOutput,
-  terminalsWatch,
 } from "../shared/contracts";
 import { BridgeConnection, listSocketAgentIds, sleep } from "./bridge";
 
@@ -17,6 +19,7 @@ type Push<C extends { event: z.ZodType }> = PluginSubscriptionContext<EventOf<C>
 interface BridgeState {
   sessions: Session[];
   terminals: Terminal[];
+  subagents: Subagent[];
 }
 
 const RETRY_MS = 2000;
@@ -30,11 +33,11 @@ function untilClosed(connection: BridgeConnection, signal: AbortSignal) {
   });
 }
 
-// --- terminals.watch -------------------------------------------------------------
+// --- agent.watch -----------------------------------------------------------------
 
-export function watchTerminals(
+export function watchAgent(
   { agentId }: { agentId: string },
-  { push, signal }: Push<typeof terminalsWatch>,
+  { push, signal }: Push<typeof agentWatch>,
 ) {
   void (async () => {
     let announcedDisconnected = false;
@@ -112,6 +115,33 @@ export function followOutput(
   })();
 }
 
+// --- subagents.transcript ----------------------------------------------------------
+
+export function followTranscript(
+  input: { agentId: string; key: string },
+  { push, signal }: Push<typeof subagentTranscript>,
+) {
+  void (async () => {
+    let connection: BridgeConnection | undefined;
+    try {
+      connection = await BridgeConnection.connect(input.agentId, signal);
+      const live = connection;
+      live.onEvent((event) => {
+        if (event.event === "transcript" && event.followId === "transcript") {
+          void push({ type: "transcript", ...(event.transcript as object) } as EventOf<typeof subagentTranscript>);
+        }
+      });
+      await live.request("subagents.follow", { followId: "transcript", key: input.key });
+      await untilClosed(live, signal);
+    } catch {
+      // Unknown subagent or no bridge.
+    } finally {
+      connection?.close();
+    }
+    if (!signal.aborted) await push({ type: "gone" });
+  })();
+}
+
 // --- agents.watch (shared monitor) -----------------------------------------------
 
 type AgentSummary = EventOf<typeof agentsWatch>["agents"][number];
@@ -175,6 +205,8 @@ class AgentsMonitor {
       workspaceId,
       running: state.terminals.filter((t) => t.status === "running").length,
       total: state.terminals.length,
+      subagentsRunning: state.subagents.filter((s) => s.status === "running").length,
+      subagentsTotal: state.subagents.length,
     });
     this.emit();
   }

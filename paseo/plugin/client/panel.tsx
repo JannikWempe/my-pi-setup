@@ -1,10 +1,23 @@
-import { type PluginAgentPanelProps, useTabState } from "@getpaseo/plugin/client";
+import { type PluginAgentPanelProps, type PluginClientContext, useTabState } from "@getpaseo/plugin/client";
 import { copyText, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo } from "react";
 import { Pressable, Text, View } from "react-native";
 import { z } from "zod";
 import type { Stream, Terminal } from "../shared/contracts";
-import { elapsed, exitLabel, formatBytes, MONO, pendingSelection, statusColor, type Theme, useConfirm, useNow } from "./format";
+import {
+  elapsed,
+  exitLabel,
+  formatBytes,
+  MONO,
+  requestSelection,
+  statusColor,
+  SUBAGENTS_PANEL,
+  takeSelection,
+  TERMINALS_PANEL,
+  type Theme,
+  useConfirm,
+  useNow,
+} from "./format";
 import { OutputView } from "./output-view";
 import {
   describeState,
@@ -14,7 +27,7 @@ import {
   SectionHeader,
   TerminalRow,
   useKill,
-  useTerminals,
+  useAgentState,
 } from "./terminals";
 
 const tabSchema = z.object({
@@ -24,9 +37,23 @@ const tabSchema = z.object({
 type TabState = z.output<typeof tabSchema>;
 const DEFAULT_TAB: TabState = { selected: null, stream: "stdout" };
 
-export function TerminalsPanel({ theme, layout, params, tab, revision }: PluginAgentPanelProps) {
+export function makeTerminalsPanel(client: PluginClientContext) {
+  return function Panel(props: PluginAgentPanelProps) {
+    return <TerminalsPanel {...props} client={client} />;
+  };
+}
+
+function TerminalsPanel({
+  theme,
+  layout,
+  params,
+  tab,
+  revision,
+  workspaceId,
+  client,
+}: PluginAgentPanelProps & { client: PluginClientContext }) {
   const agentId = params.agentId;
-  const state = useTerminals(agentId);
+  const state = useAgentState(agentId);
   const [tabState, setTabState] = useTabState(tab, tabSchema, DEFAULT_TAB);
   const confirm = useConfirm();
   const kill = useKill(agentId);
@@ -35,9 +62,8 @@ export function TerminalsPanel({ theme, layout, params, tab, revision }: PluginA
 
   // A pill popover can ask the panel to open on a specific terminal.
   useEffect(() => {
-    const requested = pendingSelection.get(agentId);
+    const requested = takeSelection(TERMINALS_PANEL, agentId);
     if (!requested) return;
-    pendingSelection.delete(agentId);
     setTabState({ ...tabState, selected: requested });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [agentId, revision]);
@@ -78,7 +104,20 @@ export function TerminalsPanel({ theme, layout, params, tab, revision }: PluginA
     <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 8 }}>
       {groups.map(({ session, terminals: items }) => (
         <View key={session.sessionId}>
-          {groups.length > 1 || session.kind !== "main" ? <SectionHeader label={session.label} theme={theme} /> : null}
+          {groups.length > 1 || session.kind !== "main" ? (
+            <SectionHeader
+              label={session.label}
+              theme={theme}
+              onPress={
+                session.subagentKey
+                  ? () => {
+                      requestSelection(SUBAGENTS_PANEL, agentId, session.subagentKey!);
+                      client.openPanel(SUBAGENTS_PANEL, { workspaceId, agentId });
+                    }
+                  : undefined
+              }
+            />
+          ) : null}
           {items.map((terminal) => (
             <TerminalRow
               key={terminal.key}

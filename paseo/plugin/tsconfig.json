@@ -9,6 +9,7 @@
     "types": ["node", "react"],
     "jsx": "react-jsx",
     "strict": true,
+    "allowImportingTsExtensions": true,
     "skipLibCheck": true,
     "noEmit": true,
     "esModuleInterop": true,

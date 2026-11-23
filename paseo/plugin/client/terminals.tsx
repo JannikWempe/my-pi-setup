@@ -2,21 +2,27 @@ import { useRpc, useSubscription } from "@getpaseo/plugin/client";
 import { useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { killTerminal, type Session, type Terminal, terminalsWatch } from "../shared/contracts";
+import { agentWatch, killTerminal, type Session, type Subagent, type Terminal } from "../shared/contracts";
 import { elapsed, exitLabel, statusColor, type Theme, useConfirm } from "./format";
 
-export type TerminalsState =
+export type AgentState =
   | { status: "loading" }
   | { status: "error"; message: string }
   | { status: "disconnected" }
-  | { status: "ready"; sessions: Session[]; terminals: Terminal[] };
+  | { status: "ready"; sessions: Session[]; terminals: Terminal[]; subagents: Subagent[] };
 
-export function useTerminals(agentId: string): TerminalsState {
-  const [state, setState] = useState<TerminalsState>({ status: "loading" });
-  const subscription = useSubscription(terminalsWatch, { agentId }, (event) => {
+/** Live sessions, terminals and subagents of one pi agent. */
+export function useAgentState(agentId: string): AgentState {
+  const [state, setState] = useState<AgentState>({ status: "loading" });
+  const subscription = useSubscription(agentWatch, { agentId }, (event) => {
     setState(
       event.connected
-        ? { status: "ready", sessions: event.sessions, terminals: event.terminals }
+        ? {
+            status: "ready",
+            sessions: event.sessions,
+            terminals: event.terminals,
+            subagents: event.subagents,
+          }
         : { status: "disconnected" },
     );
   });
@@ -153,8 +159,8 @@ export function TerminalRow({
   );
 }
 
-export function SectionHeader({ label, theme }: { label: string; theme: Theme }) {
-  return (
+export function SectionHeader({ label, theme, onPress }: { label: string; theme: Theme; onPress?: () => void }) {
+  const text = (
     <Text
       style={{
         color: theme.colors.foregroundMuted,
@@ -168,7 +174,14 @@ export function SectionHeader({ label, theme }: { label: string; theme: Theme })
       }}
     >
       {label}
+      {onPress ? " ›" : ""}
     </Text>
+  );
+  if (!onPress) return text;
+  return (
+    <Pressable accessibilityRole="button" accessibilityLabel={`Open ${label}`} onPress={onPress}>
+      {text}
+    </Pressable>
   );
 }
 
@@ -185,7 +198,7 @@ export function EmptyState({ theme, title, body }: { theme: Theme; title: string
   );
 }
 
-export function describeState(state: Exclude<TerminalsState, { status: "ready" }>) {
+export function describeState(state: Exclude<AgentState, { status: "ready" }>) {
   switch (state.status) {
     case "loading":
       return { title: "Connecting…" };
@@ -194,7 +207,7 @@ export function describeState(state: Exclude<TerminalsState, { status: "ready" }
     case "disconnected":
       return {
         title: "No pi bridge for this agent",
-        body: "Background terminals show up here for pi agents that load the Paseo bridge extension (paseo/pi-extension).",
+        body: "Background terminals and subagents show up here for pi agents that load the Paseo bridge extension (paseo/pi-extension).",
       };
   }
 }

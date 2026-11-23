@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { after, before, test } from "node:test";
 import { publishLiveSource } from "../../extensions/shared/live-registry.ts";
 import { readRange, startHub, type Hub, type TerminalViewLike } from "./src/hub.ts";
+import type { SubagentLike, SubagentsLiveLike } from "./src/subagents.ts";
 
 // --- Fakes ----------------------------------------------------------------------
 
@@ -65,6 +66,54 @@ function fakeView() {
   };
 }
 
+function fakeSubagents() {
+  const subs = new Map<string, SubagentLike & { transcript: any[]; status: any; liveAssistant?: any }>();
+  const listeners = new Set<() => void>();
+  const calls: string[] = [];
+  const notify = () => listeners.forEach((l) => l());
+  const value: SubagentsLiveLike = {
+    list: () => [...subs.values()],
+    get: (id) => subs.get(id),
+    subscribe: (l) => {
+      listeners.add(l);
+      return () => listeners.delete(l);
+    },
+    requestSend: (id, text) => calls.push(`send ${id} ${text}`),
+    requestAbort: (id) => calls.push(`abort ${id}`),
+    startByTheWay: async (prompt) => {
+      calls.push(`btw ${prompt}`);
+      return "btw-1";
+    },
+  };
+  return {
+    value,
+    calls,
+    notify,
+    add(id: string, sessionFilePath?: string) {
+      const sub = {
+        id,
+        origin: "model" as const,
+        backend: "pi",
+        title: `sub ${id}`,
+        prompt: "do it",
+        cwd: "/repo",
+        status: "running" as const,
+        createdAt: 5,
+        meta: { sessionFilePath },
+        usage: {},
+        transcript: [] as any[],
+        liveAssistant: undefined as { text: string; thinking: string } | undefined,
+        liveTools: [],
+        queued: [],
+        turns: 0,
+      };
+      subs.set(id, sub);
+      notify();
+      return sub;
+    },
+  };
+}
+
 // --- Client ---------------------------------------------------------------------
 
 function connect(socketPath: string) {
@@ -110,6 +159,7 @@ let dir: string;
 let hub: Hub;
 const main = fakeView();
 const child = fakeView();
+const subs = fakeSubagents();
 const unpublish: Array<() => void> = [];
 
 before(async () => {
@@ -125,9 +175,17 @@ before(async () => {
     publishLiveSource({
       kind: "background-terminals",
       sessionId: "child-session-123",
+      sessionFile: "/sessions/child.jsonl",
       mode: "print",
       cwd: "/repo",
       value: child.view,
+    }),
+    publishLiveSource({
+      kind: "subagents",
+      sessionId: "main-session",
+      mode: "rpc",
+      cwd: "/repo",
+      value: subs.value,
     }),
   );
   const started = await startHub({
@@ -153,7 +211,7 @@ test("hello, then state grouped by session", async () => {
   const hello = await client.next((m) => m.type === "hello");
   assert.equal(hello.agentId, "agent-1");
   assert.equal(hello.workspaceId, "ws-1");
-  assert.equal(hello.protocol, 1);
+  assert.equal(hello.protocol, 2);
   const state = await client.request("state");
   assert.deepEqual(
     state.sessions.map((s: any) => [s.kind, s.sessionId]),
@@ -237,4 +295,46 @@ test("readRange: truncated memory falls back to spill file, else lostBefore", ()
   const utf = { text: "aé", totalBytes: 3, truncatedBytes: 0 };
   assert.equal(readRange(utf, 2, 3, 100).text, "");
   assert.equal(readRange(utf, 1, 3, 100).text, "é");
+});
+
+test("subagents: state, child labels, transcript follow, send/abort/btw", async () => {
+  const sub = subs.add("sa-1", "/sessions/child.jsonl");
+  const client = connect(hub.socketPath);
+  const state = await client.request("state");
+  assert.deepEqual(
+    state.subagents.map((s: any) => [s.key, s.title, s.status]),
+    [["main-session/sa-1", "sub sa-1", "running"]],
+  );
+  const childSession = state.sessions.find((s: any) => s.sessionId === "child-session-123");
+  assert.equal(childSession.label, "sub sa-1");
+  assert.equal(childSession.subagentKey, "main-session/sa-1");
+
+  sub.transcript.push({ kind: "user", text: "do it" });
+  await client.request("subagents.follow", { followId: "t", key: "main-session/sa-1" });
+  const first = await client.next((m) => m.event === "transcript");
+  assert.equal(first.transcript.reset, true);
+  assert.deepEqual(first.transcript.items, [{ kind: "user", text: "do it" }]);
+
+  sub.liveAssistant = { text: "work", thinking: "" };
+  sub.transcript.push({ kind: "assistant", parts: [{ type: "text", text: "done" }] });
+  subs.notify();
+  const second = await client.next((m) => m.event === "transcript");
+  assert.equal(second.transcript.reset, false);
+  assert.equal(second.transcript.items.length, 1);
+  assert.equal(second.transcript.live.liveAssistant.text, "work");
+
+  // Head trimming that drops the last sent item forces a reset.
+  sub.transcript.splice(0, 2, { kind: "user", text: "again" });
+  subs.notify();
+  const third = await client.next((m) => m.event === "transcript");
+  assert.equal(third.transcript.reset, true);
+
+  await client.request("subagents.send", { key: "main-session/sa-1", text: " steer " });
+  await client.request("subagents.abort", { key: "main-session/sa-1" });
+  assert.deepEqual(await client.request("subagents.btw", { prompt: "why?" }), {
+    key: "main-session/btw-1",
+  });
+  assert.deepEqual(subs.calls, ["send sa-1 steer", "abort sa-1", "btw why?"]);
+  await assert.rejects(client.request("subagents.send", { key: "main-session/sa-1", text: " " }));
+  client.socket.destroy();
 });
