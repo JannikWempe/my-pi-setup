@@ -1,7 +1,14 @@
 {
   "extends": "../../tsconfig.json",
   "compilerOptions": {
-    "plugins": [{ "name": "@effect/language-service" }]
+    "plugins": [
+      {
+        "name": "@effect/language-service",
+        // ChildProcess / NodeServices are unstable in Effect 4 but used deliberately;
+        // keep the hint in the editor without failing `tsc`.
+        "diagnosticSeverity": { "unstableApiUsage": "suggestion" }
+      }
+    ]
   },
   "include": ["index.ts", "src/**/*.ts", "*.test.ts"]
 }
