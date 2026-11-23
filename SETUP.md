@@ -7,6 +7,10 @@ cd ~/.pi/agent
 npm install
 ```
 
+The extensions under `extensions/*` are npm workspaces, so this one command installs every
+extension's dependencies into the shared root `node_modules` (single `package-lock.json`).
+Add dependencies to an extension with `npm install <pkg> -w extensions/<name>`.
+
 ## External
 
 I do use some 3rd-party stuff. Run the `pi install` commands in `README.md`.

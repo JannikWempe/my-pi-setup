@@ -52,15 +52,14 @@ setup — do **not** float the versions.
   "type": "module",
   "scripts": {
     "check": "tsc --noEmit -p .",
-    "prepare": "effect-tsgo patch", // patches the Effect LS into the tsgo binary
+    // no "prepare": the repo root runs `effect-tsgo patch` once for all workspaces
   },
   "dependencies": {
     "effect": "4.0.0-beta.98", // EXACT pin, no ^
     "@effect/platform-node": "4.0.0-beta.98", // only if you touch fs / child processes
   },
   "devDependencies": {
-    "@effect/tsgo": "^0.19.0",
-    "typescript": "^7.0.2",
+    "typescript": "^7.0.2", // @effect/tsgo lives in the root package.json
   },
 }
 ```
@@ -87,11 +86,12 @@ the house style.
 - `typescript@7` is the **native (tsgo) TypeScript** — its `tsc` is a Go binary, and it's
   what `npm run check` runs.
 - `@effect/language-service` is **not an installed npm package** here (you won't find it in
-  `node_modules`). It's delivered by `effect-tsgo patch`, run automatically by the `prepare`
-  lifecycle script on `npm install`. The patch injects the Effect Language Service into the
+  `node_modules`). It's delivered by `effect-tsgo patch`, run automatically by the root `prepare`
+  lifecycle script on `npm install` at the repo root. (Extensions are npm workspaces sharing
+  one hoisted TypeScript; per-extension `prepare` scripts would race patching the same binary.) The patch injects the Effect Language Service into the
   tsgo binary; the tsconfig `plugins` entry then turns on Effect-aware editor diagnostics and
   quickfixes (e.g. "yield missing services", floating effects).
-- Practical sequence for a fresh/edited extension: `npm install` (runs the patch) →
+- Practical sequence for a fresh/edited extension: `npm install` at the repo root (runs the patch) →
   `npm run check`. If editor diagnostics look stale, re-run `npx effect-tsgo patch`;
   `npx effect-tsgo get-exe-path` prints the patched binary it resolved.
 - The plugin drives the _editor_; it does not change `tsc` exit codes. `npm run check` is
@@ -322,7 +322,7 @@ or format:
 
 ```bash
 cd extensions/<ext>
-npm install        # first time / after dep or script edits — runs `prepare` (effect-tsgo patch)
+(cd ../.. && npm install)  # first time / after dep edits — installs all workspaces, runs `effect-tsgo patch`
 npm run check      # tsc --noEmit -p .  ← ground-truth green/red
 npm run test       # only if the extension defines tests; keep them minimal
 ```
