@@ -1079,4 +1079,5 @@ export const codexBackend: SubagentBackend = {
   available: Effect.sync(() => resolveCodexBinary() !== undefined),
   spawn: makeCodexSession,
   resume: makeCodexSession,
+  canResume: (meta) => meta.nativeSessionId !== undefined,
 };

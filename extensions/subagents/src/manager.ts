@@ -10,6 +10,13 @@
  * imperative TUI components (which render synchronously) can read snapshots
  * and issue fire-and-forget commands without touching the Effect runtime.
  *
+ * Idle parking: a settled subagent keeps its live session (and, for claude and
+ * codex, its child process) only for `idleParkMs`. After that the session is
+ * closed and the entry turns dormant; the next `send()` reopens it through
+ * `SubagentBackend.resume`, exactly like a restored entry. A session whose
+ * event stream ends on its own (crashed process, force-closed query) turns
+ * dormant the same way, so it stays resumable instead of rejecting sends.
+ *
  * Persistence: lifecycle changes are reported as bounded `SubagentRecord`s
  * through the persist hook. `restore()` turns records from an earlier parent
  * process into dormant entries (no live session); the first `send()` to one
@@ -52,6 +59,8 @@ import {
 
 export const MAX_RUNNING = 4;
 export const MAX_TRACKED = 64;
+/** How long a settled subagent keeps its live session before it is parked. */
+export const IDLE_PARK_MS = 5 * 60_000;
 const STOP_TIMEOUT_MS = 5_000;
 const ERROR_TEXT_MAX_LENGTH = 4_096;
 const TRANSCRIPT_TEXT_MAX_LENGTH = 64 * 1_024;
@@ -111,8 +120,15 @@ interface Entry {
   session?: SubagentSession;
   scope?: Scope.Closeable;
   pump?: Fiber.Fiber<void>;
+  /** Closing a detached session; a resume waits for it to finish first. */
+  closing?: Fiber.Fiber<void>;
+  /** Pending idle park while settled with a live session. */
+  idleTimer?: ReturnType<typeof setTimeout>;
   /** Original spawn hints, persisted so a resume reapplies them. */
   hints: { model?: string; reasoningEffort?: ReasoningEffort };
+  /** Parent context of the original spawn, reused when a parked session
+   * resumes (restored entries fall back to the restore() provider). */
+  parent?: ParentContext;
   /** Last persisted record (serialized), to skip identical writes. */
   persisted?: string;
   liveToolMap: Map<string, LiveToolState>;
@@ -202,7 +218,13 @@ export class SubagentManager extends Context.Service<
 
 // --- Implementation --------------------------------------------------------------
 
+/** Idle time before a settled session is parked (overridable in tests). */
+export const IdleParkMs = Context.Reference<number>("subagents/IdleParkMs", {
+  defaultValue: () => IDLE_PARK_MS,
+});
+
 const makeManager = Effect.gen(function* () {
+  const idleParkMs = yield* IdleParkMs;
   const registry = yield* BackendRegistry;
   // Detached forker for sync contexts (read-model commands, pruning) that
   // preserves the manager's services instead of using the global runtime.
@@ -273,10 +295,72 @@ const makeManager = Effect.gen(function* () {
     }
   };
 
-  const closeEntryScope = (entry: Entry) =>
-    entry.scope
-      ? Scope.close(entry.scope, Exit.void).pipe(Effect.ignore)
-      : Effect.void;
+  const clearIdleTimer = (entry: Entry) => {
+    if (entry.idleTimer) clearTimeout(entry.idleTimer);
+    entry.idleTimer = undefined;
+  };
+
+  /**
+   * Drop the entry's live session and close its scope in the background, so
+   * the next send() resumes it. Returns an effect that awaits the close
+   * (bounded, like every other teardown). Safe to call from the session's
+   * own pump: the close runs detached, never inside the scope it closes.
+   */
+  const detachSession = (entry: Entry): Effect.Effect<void> => {
+    clearIdleTimer(entry);
+    const scope = entry.scope;
+    entry.session = undefined;
+    entry.scope = undefined;
+    entry.pump = undefined;
+    if (!scope)
+      return entry.closing
+        ? Fiber.await(entry.closing).pipe(Effect.asVoid)
+        : Effect.void;
+    const fiber = runDetached(
+      Scope.close(scope, Exit.void).pipe(
+        Effect.timeout(STOP_TIMEOUT_MS),
+        Effect.ignore,
+      ),
+    );
+    entry.closing = fiber;
+    cleanups.add(fiber);
+    fiber.addObserver(() => {
+      cleanups.delete(fiber);
+      if (entry.closing === fiber) entry.closing = undefined;
+    });
+    return Fiber.await(fiber).pipe(Effect.asVoid);
+  };
+
+  /** Park an idle session if it is still idle and can be resumed later. */
+  const parkIfIdle = (entry: Entry) => {
+    entry.idleTimer = undefined;
+    const s = entry.snapshot;
+    if (
+      disposed ||
+      !entry.session ||
+      entries.get(s.id) !== entry ||
+      s.status === "running" ||
+      entry.restarting
+    ) {
+      return;
+    }
+    // Don't pull the session out from under an open takeover view.
+    if ((idListeners.get(s.id)?.size ?? 0) > 0) {
+      scheduleIdlePark(entry);
+      return;
+    }
+    if (!registry.get(s.backend)?.canResume(s.meta)) return;
+    void detachSession(entry);
+  };
+
+  const scheduleIdlePark = (entry: Entry) => {
+    clearIdleTimer(entry);
+    if (disposed || !entry.session) return;
+    const timer = setTimeout(() => parkIfIdle(entry), idleParkMs);
+    // An idle timer must never keep the parent process alive.
+    timer.unref?.();
+    entry.idleTimer = timer;
+  };
 
   const toRecord = (entry: Entry): SubagentRecord => {
     const s = entry.snapshot;
@@ -330,9 +414,7 @@ const makeManager = Effect.gen(function* () {
     for (const entry of candidates) {
       if (entries.size <= MAX_TRACKED) break;
       entries.delete(entry.snapshot.id);
-      const fiber = runDetached(closeEntryScope(entry));
-      cleanups.add(fiber);
-      fiber.addObserver(() => cleanups.delete(fiber));
+      void detachSession(entry);
     }
   };
 
@@ -370,6 +452,7 @@ const makeManager = Effect.gen(function* () {
     s.liveTools = [];
     s.queued = [];
     const consumed = (waitInterest.get(s.id) ?? 0) > 0;
+    scheduleIdlePark(entry);
     persist(entry);
     notify(s.id);
     try {
@@ -385,6 +468,7 @@ const makeManager = Effect.gen(function* () {
     const s = entry.snapshot;
     switch (event._tag) {
       case "RunStarted":
+        clearIdleTimer(entry);
         entry.restarting = false;
         s.status = "running";
         s.settledAt = undefined;
@@ -502,7 +586,9 @@ const makeManager = Effect.gen(function* () {
   /**
    * Fold the session's event stream into the snapshot. Tied to the entry
    * scope, so closing the scope stops it. If the stream ends while the
-   * subagent still looks running, the backend died out from under us.
+   * subagent still looks running, the backend died out from under us. If it
+   * ends while this session is still the entry's live one, the backend closed
+   * itself: detach it so the next send resumes instead of failing.
    */
   const attachPump = (
     entry: Entry,
@@ -521,6 +607,9 @@ const makeManager = Effect.gen(function* () {
                 errorText: "Backend event stream ended unexpectedly",
               });
             }
+            if (!disposed && entry.session === session) {
+              void detachSession(entry);
+            }
           }),
         ),
       );
@@ -537,7 +626,10 @@ const makeManager = Effect.gen(function* () {
           message: `Cannot resume "${s.id}": backend "${s.backend}" is not available.`,
         });
       }
-      const parent = resumeParentFor?.(s.cwd);
+      // A parked session may still be shutting down; never run two native
+      // sessions on the same handle at once.
+      if (entry.closing) yield* Fiber.await(entry.closing);
+      const parent = entry.parent ?? resumeParentFor?.(s.cwd);
       if (!parent) {
         return yield* new SendError({
           message: `Cannot resume "${s.id}": no parent session context.`,
@@ -644,6 +736,7 @@ const makeManager = Effect.gen(function* () {
           scope,
           liveToolMap: new Map(),
           hints: { model: task.model, reasoningEffort: task.reasoningEffort },
+          parent: task.parent,
         };
         entries.set(id, entry);
         yield* attachPump(entry, session, scope);
@@ -714,12 +807,9 @@ const makeManager = Effect.gen(function* () {
             "Abort deadline exceeded; session was force-disposed";
           notify(entry.snapshot.id);
         });
-        // Bound the close like disposeAll does: a stuck backend finalizer
-        // must not hang cancel after the run is already settled.
-        yield* closeEntryScope(entry).pipe(
-          Effect.timeout(STOP_TIMEOUT_MS),
-          Effect.ignore,
-        );
+        // Detached and bounded: a stuck backend finalizer must not hang
+        // cancel, and the next send resumes a fresh native session.
+        yield* detachSession(entry);
       }
     });
 
@@ -791,6 +881,7 @@ const makeManager = Effect.gen(function* () {
         // both pass the check in that window. Cleared by RunStarted/settle,
         // or here when the backend rejects the send.
         entry.restarting = true;
+        clearIdleTimer(entry);
         const session = entry.session
           ? Effect.succeed(entry.session)
           : resumeEntry(entry);
@@ -885,11 +976,18 @@ const makeManager = Effect.gen(function* () {
     entries.clear();
     yield* Effect.forEach(
       all,
-      (entry) =>
-        closeEntryScope(entry).pipe(
-          Effect.timeout(STOP_TIMEOUT_MS),
-          Effect.ignore,
-        ),
+      (entry) => {
+        clearIdleTimer(entry);
+        const scope = entry.scope;
+        entry.session = undefined;
+        entry.scope = undefined;
+        return scope
+          ? Scope.close(scope, Exit.void).pipe(
+              Effect.timeout(STOP_TIMEOUT_MS),
+              Effect.ignore,
+            )
+          : Effect.void;
+      },
       { concurrency: "unbounded" },
     );
     // Pruning cleanups are detached; bound them like everything else so a

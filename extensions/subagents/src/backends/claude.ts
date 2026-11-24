@@ -718,4 +718,5 @@ export const claudeBackend: SubagentBackend = {
   available: Effect.sync(() => resolveClaudeBinary() !== undefined),
   spawn: makeClaudeSession,
   resume: makeClaudeSession,
+  canResume: (meta) => meta.nativeSessionId !== undefined,
 };

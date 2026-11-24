@@ -53,6 +53,7 @@ export function makeStubBackend(profile: StubProfile): SubagentBackend {
     available: Effect.succeed(true),
     spawn: (task) => makeStubSession(profile, task),
     resume: (task) => makeStubSession(profile, task),
+    canResume: (meta) => meta.nativeSessionId !== undefined,
   };
 }
 

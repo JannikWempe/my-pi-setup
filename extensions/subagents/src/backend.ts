@@ -72,6 +72,11 @@ export interface SubagentBackend {
   resume(
     task: ResumeTask,
   ): Effect.Effect<SubagentSession, SpawnError, Scope.Scope>;
+  /**
+   * Whether `resume` can reopen a session with these recorded handles. The
+   * manager only parks (closes) idle sessions it can bring back later.
+   */
+  canResume(meta: SubagentMeta): boolean;
 }
 
 /** Registry of all wired backends, keyed by name. */

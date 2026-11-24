@@ -632,4 +632,7 @@ export const piBackend: SubagentBackend = {
   available: Effect.succeed(true),
   spawn: makePiSession,
   resume: makePiSession,
+  // pi writes the session file only after the first response.
+  canResume: (meta) =>
+    meta.sessionFilePath !== undefined && fs.existsSync(meta.sessionFilePath),
 };
